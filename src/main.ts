@@ -593,9 +593,11 @@ function showFound(results: ChatResult[], summary?: ScanSummary) {
   const how = summary
     ? h("p", {
         class: "hint",
-        textContent: summary.fullScan
-          ? "Это была полная проверка всех чатов."
-          : `Из кэша без запросов к Telegram: ${summary.fromCache} чатов. Найденное из кэша сверено с сервером.`,
+        textContent:
+          `Проверено ваших сообщений с текстом: ${summary.scannedMessages} в ${summary.scannedChats} чатах. ` +
+          (summary.fullScan
+            ? "Это была полная проверка."
+            : `Из кэша без запросов к Telegram: ${summary.fromCache} чатов, найденное сверено с сервером.`),
       })
     : null;
 

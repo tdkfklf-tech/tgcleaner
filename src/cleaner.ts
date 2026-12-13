@@ -284,6 +284,9 @@ export interface ScanSummary {
   fullScan: boolean;
   /** Сколько чатов взято из кэша без запросов к Telegram. */
   fromCache: number;
+  /** Сколько моих сообщений с текстом проверено и в скольких чатах — чтобы видеть полноту поиска. */
+  scannedMessages: number;
+  scannedChats: number;
 }
 
 export async function scan(
@@ -328,6 +331,8 @@ export async function scan(
 
   const results: ChatResult[] = [];
   let fromCache = 0;
+  let scannedMessages = 0;
+  let scannedChats = 0;
 
   await runPool(dialogs, CONCURRENCY, async (d) => {
     const key = chatInfo(d).key;
@@ -376,6 +381,8 @@ export async function scan(
       if (stale.length) messages = applyServerCheck(messages, await checkOnServer(client, d.inputEntity, stale, onWait));
 
       res.ids = messages.filter(isMatch).map((m) => m[0]);
+      scannedMessages += messages.length;
+      scannedChats++;
       if (plan.kind !== "skip" || stale.length) {
         await save({ key, syncedUntil: Math.max(cutoff, entry?.syncedUntil ?? 0), topSeen, messages });
       }
@@ -392,7 +399,7 @@ export async function scan(
   // Поиск по части чатов продолжает проход, но не закрывает его.
   const wasFull = pass.start > 0 && isEverywhere(opts.scope);
   if (wasFull && cacheOk) await putMeta({ ...meta, fullPassStart: pass.start, lastFullScan: pass.start }).catch(() => {});
-  return { results, fullScan: wasFull, fromCache };
+  return { results, fullScan: wasFull, fromCache, scannedMessages, scannedChats };
 }
 
 export async function deleteFound(client: TelegramClient, chats: ChatResult[], onProgress: ProgressFn): Promise<void> {

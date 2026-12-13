@@ -17,6 +17,17 @@ describe("режим «по контексту» (contains)", () => {
   it("нет совпадения", () => expect(matches("contains", "собака", "у меня есть кот")).toBe(false));
 });
 
+describe("нормализация текста", () => {
+  it("ё и е считаются одной буквой", () => {
+    expect(matches("contains", "еще", "ну ЕЩЁ раз")).toBe(true);
+    expect(matches("contains", "ещё", "ну еще раз")).toBe(true);
+  });
+  it("перенос строки и двойные пробелы внутри фразы", () =>
+    expect(matches("contains", "добрый вечер", "добрый\n  вечер всем")).toBe(true));
+  it("неразрывный пробел", () => expect(matches("exact", "привет мир", "привет\u00A0мир")).toBe(true));
+  it("невидимые символы", () => expect(matches("contains", "привет", "при\u200Bвет")).toBe(true));
+});
+
 describe("пустые сообщения и пустой запрос", () => {
   it("сообщение без текста не подходит", () => {
     expect(matches("contains", "a", "")).toBe(false);
