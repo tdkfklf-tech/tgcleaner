@@ -84,3 +84,19 @@ export async function cacheStats(): Promise<{ chats: number; messages: number; l
   for (const c of chats.values()) messages += c.messages.length;
   return { chats: chats.size, messages, lastFullScan: meta?.lastFullScan };
 }
+
+/** Удаляет базу кэша целиком (не просто очищает), закрыв перед этим своё соединение с ней. */
+export async function deleteCacheDatabase(): Promise<void> {
+  if (dbPromise) {
+    try {
+      (await dbPromise).close();
+    } catch {
+      /* база и не открывалась */
+    }
+    dbPromise = null;
+  }
+  await new Promise<void>((resolve) => {
+    const req = indexedDB.deleteDatabase(DB_NAME);
+    req.onsuccess = req.onerror = req.onblocked = () => resolve();
+  });
+}

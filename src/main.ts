@@ -2,6 +2,7 @@ import "./polyfills"; // должен идти первым: GramJS ждёт г�
 import type { TelegramClient } from "telegram";
 import { CONCURRENCY, chatInfo, deleteFound, loadDialogs, scan, serverNow, type ChatResult, type Progress, type ScanSummary } from "./cleaner";
 import { cacheStats, clearCache } from "./cache";
+import { wipeEverything } from "./wipe";
 import { FULL_RESCAN_DAYS } from "./cachePlan";
 import type { Mode } from "./match";
 import {
@@ -150,7 +151,7 @@ function showLoginForm() {
       const { phoneCodeHash, isCodeViaApp } = await withTimeout(c.connect().then(() => requestCode(c, creds, number)));
       showCodeForm(creds, number, phoneCodeHash, isCodeViaApp);
     },
-    extra: [qrButton, qrErr],
+    extra: [qrButton, qrErr, wipeButton()],
   });
 }
 
@@ -372,7 +373,49 @@ function showMain() {
     ),
     h("div", { class: "row" }, logout, resetCache),
     apiKeysBlock(),
+    wipeButton(),
   );
+}
+
+/**
+ * Кнопка полного стирания данных приложения с устройства. Срабатывает со второго нажатия,
+ * чтобы не стереть всё случайно.
+ */
+function wipeButton() {
+  const btn = h("button", { class: "ghost danger-text", textContent: "Стереть все данные приложения с устройства" });
+  let armed = false;
+  btn.onclick = async () => {
+    if (!armed) {
+      armed = true;
+      btn.textContent = "Точно стереть? Нажмите ещё раз";
+      setTimeout(() => {
+        armed = false;
+        btn.textContent = "Стереть все данные приложения с устройства";
+      }, 5000);
+      return;
+    }
+    btn.disabled = true;
+    btn.textContent = "Стираю…";
+    await wipeEverything(client).catch(() => {});
+    client = null;
+    scope = loadScope();
+    draftQuery = "";
+    screen(
+      h(
+        "div",
+        { class: "card" },
+        h("div", { textContent: "Все данные приложения стёрты с этого устройства." }),
+        h("p", {
+          class: "hint",
+          textContent:
+            "Сессия завершена в Telegram, удалены API-ключи, кэш сообщений и настройки. " +
+            "Сам браузер ещё помнит, что вы открывали этот адрес: историю посещений можно очистить в настройках браузера. " +
+            "В Telegram уведомление о входе нового устройства остаётся в чате «Telegram», его можно удалить вручную.",
+        }),
+      ),
+    );
+  };
+  return btn;
 }
 
 /** Блок «Где искать»: типы чатов, архив и ручной выбор конкретных чатов. */
