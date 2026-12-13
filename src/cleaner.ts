@@ -6,6 +6,7 @@
  */
 import bigInt from "big-integer";
 import { Api, TelegramClient } from "telegram";
+import { getPeerId } from "telegram/Utils";
 import type { Dialog } from "telegram/tl/custom/dialog";
 import { chunk, isBeforeCutoff, matches, type Mode } from "./match";
 import { runPool } from "./pool";
@@ -262,6 +263,82 @@ export async function loadDialogs(client: TelegramClient, onCount: (n: number) =
   return [...byId.values()];
 }
 
+/**
+ * Второй проход: серверный поиск Telegram сразу по всем личным чатам (messages.searchGlobal с users_only).
+ * Ограничен личными чатами, чтобы не листать тысячи чужих сообщений из групп. Он делает две вещи:
+ * - находит чужие сообщения с этим текстом в личных чатах: там Telegram разрешает удалять их у обеих сторон;
+ * - подстраховывает поиск по чатам: если какое-то моё сообщение не загрузилось, оно найдётся здесь.
+ * Каждый результат проверяется локально тем же сравнением и отсечкой. Возвращает число добавленных сообщений.
+ */
+async function globalSearch(
+  client: TelegramClient,
+  query: string,
+  mode: Mode,
+  cutoff: number,
+  dialogs: Dialog[],
+  results: ChatResult[],
+  onStage: (t: string) => void,
+  onWait: (s: number) => void,
+): Promise<number> {
+  const q = query.replace(/\s+/g, " ").trim();
+  if (!q) return 0;
+  const byKey = new Map(dialogs.map((d) => [chatInfo(d).key, d]));
+  const resultByKey = new Map(results.map((r) => [r.key, r]));
+  let added = 0;
+  let offsetRate = 0;
+  let offsetPeer: Api.TypeInputPeer = new Api.InputPeerEmpty();
+  let offsetId = 0;
+  for (let pageNo = 0; pageNo < 100; pageNo++) {
+    onStage(`поиск Telegram по личным чатам: страница ${pageNo + 1}`);
+    const page = await withFlood(
+      () =>
+        client.invoke(
+          new Api.messages.SearchGlobal({
+            usersOnly: true,
+            q,
+            filter: new Api.InputMessagesFilterEmpty(),
+            minDate: 0,
+            maxDate: cutoff,
+            offsetRate,
+            offsetPeer,
+            offsetId,
+            limit: PAGE_SIZE,
+          }),
+        ),
+      onWait,
+    );
+    if (page instanceof Api.messages.MessagesNotModified || page.messages.length === 0) break;
+    for (const m of page.messages) {
+      if (!(m instanceof Api.Message)) continue;
+      const key = getPeerId(m.peerId);
+      const d = byKey.get(key);
+      if (!d) continue; // чат вне выбранной области поиска
+      const info = chatInfo(d);
+      const privateChat = info.kind === "private" || info.kind === "bots" || info.kind === "saved";
+      if (!m.out && !privateChat) continue; // чужие сообщения в группах удалить нельзя
+      if (!isBeforeCutoff(m.date, cutoff) || !matches(mode, query, textOf(m))) continue;
+      let r = resultByKey.get(key);
+      if (!r) {
+        r = { key, title: titleOf(d), peer: d.inputEntity, ids: [], deleted: 0 };
+        resultByKey.set(key, r);
+        results.push(r);
+      }
+      if (!r.ids.includes(m.id)) {
+        r.ids.push(m.id);
+        added++;
+      }
+    }
+    if (page instanceof Api.messages.Messages) break; // сервер отдал всё сразу
+    const last = page.messages[page.messages.length - 1] as Api.Message;
+    const next = page instanceof Api.messages.MessagesSlice && page.nextRate ? page.nextRate : last.date;
+    if (next === offsetRate && last.id === offsetId) break;
+    offsetRate = next;
+    offsetId = last.id;
+    offsetPeer = await client.getInputEntity(last.peerId);
+  }
+  return added;
+}
+
 export interface ScanOptions {
   /** Игнорировать кэш и загрузить всё заново. */
   full: boolean;
@@ -287,6 +364,8 @@ export interface ScanSummary {
   /** Сколько моих сообщений с текстом проверено и в скольких чатах — чтобы видеть полноту поиска. */
   scannedMessages: number;
   scannedChats: number;
+  /** Сколько подходящих сообщений нашёл только серверный поиск (чужие в личных чатах и пропущенные свои). */
+  extraFromServer: number;
 }
 
 export async function scan(
@@ -395,11 +474,18 @@ export async function scan(
     report();
   });
 
+  const extra = await globalSearch(client, query, mode, cutoff, dialogs, results, (t) => {
+    state.current = t;
+    report();
+  }, onWait).catch(() => 0);
+  state.found += extra;
+  report();
+
   // Проход завершён, только если искали везде: тогда все чаты обновлены после его начала.
   // Поиск по части чатов продолжает проход, но не закрывает его.
   const wasFull = pass.start > 0 && isEverywhere(opts.scope);
   if (wasFull && cacheOk) await putMeta({ ...meta, fullPassStart: pass.start, lastFullScan: pass.start }).catch(() => {});
-  return { results, fullScan: wasFull, fromCache, scannedMessages, scannedChats };
+  return { results, fullScan: wasFull, fromCache, scannedMessages, scannedChats, extraFromServer: extra };
 }
 
 export async function deleteFound(client: TelegramClient, chats: ChatResult[], onProgress: ProgressFn): Promise<void> {

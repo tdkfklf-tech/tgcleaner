@@ -362,7 +362,8 @@ function showMain() {
       scopeBlock(),
       h("p", {
         class: "hint",
-        textContent: "Ищутся только ваши сообщения. Удаляются у всех собеседников. Регистр букв не важен.",
+        textContent:
+          "Ищутся ваши сообщения, а в личных чатах ещё и сообщения собеседников с этим текстом. Удаляются у всех. Регистр букв не важен.",
       }),
       fullLabel,
       cacheInfo,
@@ -595,6 +596,9 @@ function showFound(results: ChatResult[], summary?: ScanSummary) {
         class: "hint",
         textContent:
           `Проверено ваших сообщений с текстом: ${summary.scannedMessages} в ${summary.scannedChats} чатах. ` +
+          (summary.extraFromServer
+            ? `Поиск Telegram по личным чатам добавил ещё ${summary.extraFromServer}. `
+            : "") +
           (summary.fullScan
             ? "Это была полная проверка."
             : `Из кэша без запросов к Telegram: ${summary.fromCache} чатов, найденное сверено с сервером.`),
