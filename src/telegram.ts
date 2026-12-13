@@ -48,29 +48,56 @@ export function hasSavedSession(): boolean {
   return !!localStorage.getItem(KEY_SESSION);
 }
 
-export interface AuthPrompts {
-  phone: () => Promise<string>;
-  code: () => Promise<string>;
-  password: (hint?: string) => Promise<string>;
-  onError: (err: Error) => void;
+/** Шаг 1 входа: отправить код подтверждения на номер. */
+export async function requestCode(client: TelegramClient, creds: ApiCreds, phone: string) {
+  return client.sendCode(creds, phone);
 }
 
-/** Вход по номеру, коду и паролю 2FA. Регистрацию новых аккаунтов не выполняем. */
-export async function signIn(client: TelegramClient, p: AuthPrompts): Promise<void> {
-  await client.start({
-    phoneNumber: p.phone,
-    phoneCode: p.code,
-    password: p.password,
-    firstAndLastNames: async () => {
+/** Шаг 2 входа: ввести код. Возвращает "password", если на аккаунте включена двухэтапная аутентификация. */
+export async function submitCode(
+  client: TelegramClient,
+  phone: string,
+  phoneCodeHash: string,
+  code: string,
+): Promise<"ok" | "password"> {
+  try {
+    const res = await client.invoke(new Api.auth.SignIn({ phoneNumber: phone, phoneCodeHash, phoneCode: code }));
+    if (res instanceof Api.auth.AuthorizationSignUpRequired) {
       throw new Error("Этот номер не зарегистрирован в Telegram");
-    },
-    // true останавливает вход; при неверном коде или пароле GramJS просто спросит ещё раз.
-    onError: async (err) => {
-      p.onError(err);
-      return err.message.includes("не зарегистрирован");
-    },
-  });
+    }
+  } catch (err) {
+    if ((err as { errorMessage?: string }).errorMessage === "SESSION_PASSWORD_NEEDED") return "password";
+    throw err;
+  }
   persistSession(client);
+  return "ok";
+}
+
+/** Шаг 3 входа (если нужен): пароль двухэтапной аутентификации. */
+export async function submitPassword(client: TelegramClient, creds: ApiCreds, password: string): Promise<void> {
+  let failure: Error | null = null;
+  try {
+    await client.signInWithPassword(creds, {
+      password: async () => password,
+      onError: async (err) => {
+        failure = err;
+        return true; // не повторять: ошибку покажем в форме
+      },
+    });
+  } catch (err) {
+    throw failure ?? err;
+  }
+  persistSession(client);
+}
+
+/** Подсказка к паролю 2FA, если пользователь её задал. */
+export async function passwordHint(client: TelegramClient): Promise<string | undefined> {
+  try {
+    const p = await client.invoke(new Api.account.GetPassword());
+    return p.hint || undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Выход: завершает сессию на стороне Telegram и стирает её на устройстве. */

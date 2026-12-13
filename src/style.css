@@ -54,3 +54,4 @@ td.num { text-align: right; white-space: nowrap; }
 details summary { cursor: pointer; color: var(--hint); font-size: 14px; }
 .row { display: flex; justify-content: space-between; align-items: center; }
 [hidden] { display: none !important; }
+.field { display: flex; flex-direction: column; gap: 6px; }

@@ -2,7 +2,19 @@ import "./polyfills"; // должен идти первым: GramJS ждёт г�
 import type { TelegramClient } from "telegram";
 import { CONCURRENCY, deleteFound, scan, serverNow, type ChatResult, type Progress } from "./cleaner";
 import type { Mode } from "./match";
-import { createClient, hasSavedSession, loadApiCreds, persistSession, saveApiCreds, signIn, signOut } from "./telegram";
+import {
+  createClient,
+  hasSavedSession,
+  loadApiCreds,
+  passwordHint,
+  persistSession,
+  requestCode,
+  saveApiCreds,
+  signOut,
+  submitCode,
+  submitPassword,
+  type ApiCreds,
+} from "./telegram";
 import { tg, keepAwake } from "./platform";
 
 const app = document.getElementById("app")!;
@@ -26,134 +38,168 @@ function screen(...nodes: Node[]) {
   app.replaceChildren(h("h1", { textContent: "TgCleaner" }), ...nodes);
 }
 
-/* ---------- Шаг 1: api_id и api_hash ---------- */
+/* ---------- Вход: api_id, api_hash и номер на одном экране, затем код и пароль ---------- */
 
-function showCredsForm() {
-  const id = h("input", { inputMode: "numeric", placeholder: "api_id" });
-  const hash = h("input", { placeholder: "api_hash", autocomplete: "off" });
+/**
+ * Карточка с формой: кнопка блокируется на время запроса и показывает, что идёт работа,
+ * а любая ошибка выводится прямо под полями.
+ */
+function formCard(opts: {
+  fields: Node[];
+  button: string;
+  busyText: string;
+  onSubmit: () => Promise<void>;
+  extra?: Node[];
+}) {
   const err = h("div", { class: "error" });
-  const btn = h("button", { textContent: "Продолжить" });
-  btn.onclick = () => {
-    const apiId = Number(id.value.trim());
-    const apiHash = hash.value.trim();
-    if (!Number.isInteger(apiId) || apiId <= 0 || !/^[0-9a-f]{32}$/i.test(apiHash)) {
-      err.textContent = "Проверьте api_id (число) и api_hash (32 символа).";
-      return;
+  const btn = h("button", { textContent: opts.button });
+  const submit = async () => {
+    if (btn.disabled) return;
+    err.textContent = "";
+    btn.disabled = true;
+    btn.textContent = opts.busyText;
+    try {
+      await opts.onSubmit();
+    } catch (e) {
+      err.textContent = humanAuthError(e);
+      btn.disabled = false;
+      btn.textContent = opts.button;
     }
-    saveApiCreds({ apiId, apiHash });
-    void startLogin();
   };
-  screen(
-    h(
-      "div",
-      { class: "card" },
-      h("p", { class: "hint", textContent: "Получите api_id и api_hash на my.telegram.org → API development tools. Они хранятся только на этом устройстве." }),
-      h("label", { textContent: "api_id" }),
-      id,
-      h("label", { textContent: "api_hash" }),
-      hash,
-      err,
-      btn,
-    ),
-  );
+  btn.onclick = () => void submit();
+  for (const f of opts.fields) {
+    if (f instanceof HTMLInputElement) f.onkeydown = (e) => e.key === "Enter" && void submit();
+  }
+  screen(h("div", { class: "card" }, ...opts.fields, err, btn), ...(opts.extra ?? []));
+  (opts.fields.find((f) => f instanceof HTMLInputElement && !f.value) as HTMLInputElement | undefined)?.focus();
 }
 
-/* ---------- Шаг 2: вход в аккаунт ---------- */
+function field(label: string, input: HTMLInputElement, hint?: string) {
+  return h("div", { class: "field" }, h("label", { textContent: label }), input, hint ? h("p", { class: "hint", textContent: hint }) : null);
+}
 
-/** Показывает одно поле ввода и ждёт ответа пользователя. */
-function ask(title: string, opts: { type?: string; hint?: string; error?: string } = {}): Promise<string> {
-  return new Promise((resolve) => {
-    const input = h("input", { type: opts.type ?? "text", autocomplete: "off" });
-    const btn = h("button", { textContent: "Далее" });
-    const submit = () => {
-      if (input.value.trim()) resolve(input.value.trim());
-    };
-    btn.onclick = submit;
-    input.onkeydown = (e) => e.key === "Enter" && submit();
-    screen(
-      h(
-        "div",
-        { class: "card" },
-        h("label", { textContent: title }),
-        opts.hint ? h("p", { class: "hint", textContent: opts.hint }) : null,
-        input,
-        opts.error ? h("div", { class: "error", textContent: opts.error }) : null,
-        btn,
-      ),
-      resetCredsLink(),
-    );
-    input.focus();
+/**
+ * Ограничение по времени для сетевых шагов входа. Если Telegram недоступен, GramJS переподключается
+ * бесконечно, и без этого кнопка навсегда осталась бы в состоянии «Отправляю код…».
+ */
+async function withTimeout<T>(work: Promise<T>, ms = 25000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("CONNECT_TIMEOUT")), ms);
+  });
+  try {
+    return await Promise.race([work, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function boot() {
+  const creds = loadApiCreds();
+  if (creds && hasSavedSession()) {
+    screen(h("p", { class: "hint", textContent: "Подключение к Telegram…" }));
+    try {
+      client = createClient(creds);
+      if (await withTimeout(client.connect().then(() => client!.checkAuthorization()))) return showMain();
+    } catch {
+      /* сессия недействительна или нет сети — покажем форму входа */
+    }
+  }
+  showLoginForm();
+}
+
+function showLoginForm() {
+  const saved = loadApiCreds();
+  const apiId = h("input", { inputMode: "numeric", autocomplete: "off", value: saved ? String(saved.apiId) : "" });
+  const apiHash = h("input", { autocomplete: "off", value: saved?.apiHash ?? "" });
+  const phone = h("input", { type: "tel", autocomplete: "tel", placeholder: "+79991234567" });
+
+  formCard({
+    fields: [
+      h("p", {
+        class: "hint",
+        textContent: "api_id и api_hash берутся на my.telegram.org → API development tools. Всё хранится только на этом устройстве.",
+      }),
+      field("api_id", apiId),
+      field("api_hash", apiHash),
+      field("Номер телефона", phone, "В международном формате, с плюсом и кодом страны."),
+    ],
+    button: "Получить код",
+    busyText: "Отправляю код…",
+    onSubmit: async () => {
+      const creds = { apiId: Number(apiId.value.trim()), apiHash: apiHash.value.trim() };
+      const number = phone.value.replace(/[\s()-]/g, "");
+      if (!Number.isInteger(creds.apiId) || creds.apiId <= 0) throw new Error("api_id должен быть числом.");
+      if (!/^[0-9a-f]{32}$/i.test(creds.apiHash)) throw new Error("api_hash должен состоять из 32 символов (0-9, a-f).");
+      if (!/^\+?\d{7,15}$/.test(number)) throw new Error("Проверьте номер телефона: только цифры и плюс в начале.");
+      saveApiCreds(creds);
+      // Новый клиент на случай, если api_id/api_hash поменялись.
+      await client?.disconnect().catch(() => {});
+      client = createClient(creds);
+      const c = client;
+      const { phoneCodeHash, isCodeViaApp } = await withTimeout(c.connect().then(() => requestCode(c, creds, number)));
+      showCodeForm(creds, number, phoneCodeHash, isCodeViaApp);
+    },
   });
 }
 
-function resetCredsLink() {
-  const b = h("button", { class: "ghost", textContent: "Сменить api_id / api_hash" });
-  b.onclick = async () => {
-    await signOut(client);
-    client = null;
-    localStorage.removeItem("tgcleaner.api");
-    showCredsForm();
-  };
-  return b;
+function showCodeForm(creds: ApiCreds, phone: string, phoneCodeHash: string, viaApp: boolean) {
+  const code = h("input", { inputMode: "numeric", autocomplete: "one-time-code" });
+  const back = h("button", { class: "ghost", textContent: "← Изменить номер или api_id" });
+  back.onclick = () => showLoginForm();
+  formCard({
+    fields: [
+      field(
+        "Код подтверждения",
+        code,
+        viaApp ? "Код пришёл в приложение Telegram, в чат «Telegram»." : "Код пришёл по SMS.",
+      ),
+    ],
+    button: "Войти",
+    busyText: "Проверяю код…",
+    onSubmit: async () => {
+      if (!code.value.trim()) throw new Error("Введите код.");
+      const r = await withTimeout(submitCode(client!, phone, phoneCodeHash, code.value.trim()));
+      if (r === "ok") showMain();
+      else await showPasswordForm(creds);
+    },
+    extra: [back],
+  });
 }
 
-async function startLogin() {
-  const creds = loadApiCreds();
-  if (!creds) return showCredsForm();
-  screen(h("p", { class: "hint", textContent: "Подключение к Telegram…" }));
-  client = createClient(creds);
-  let lastError = "";
-  try {
-    await client.connect();
-    if (hasSavedSession() && (await client.checkAuthorization())) {
-      return showMain();
-    }
-    await signIn(client, {
-      phone: () => ask("Номер телефона", { type: "tel", hint: "В международном формате, например +79991234567" }),
-      code: () =>
-        ask("Код из Telegram", {
-          type: "text",
-          hint: "Код пришёл в приложение Telegram (чат «Telegram»).",
-          error: takeError(),
-        }),
-      password: (hint) =>
-        ask("Пароль двухэтапной аутентификации", {
-          type: "password",
-          hint: hint ? `Подсказка: ${hint}` : undefined,
-          error: takeError(),
-        }),
-      onError: (e) => {
-        lastError = humanAuthError(e.message);
-      },
-    });
-    showMain();
-  } catch (e) {
-    screen(
-      h("div", { class: "card" }, h("div", { class: "error", textContent: `Не удалось войти: ${(e as Error).message}` })),
-      retryButton(),
-      resetCredsLink(),
-    );
-  }
-  function takeError() {
-    const e = lastError;
-    lastError = "";
-    return e;
-  }
+async function showPasswordForm(creds: ApiCreds) {
+  const hint = await passwordHint(client!);
+  const pwd = h("input", { type: "password", autocomplete: "current-password" });
+  formCard({
+    fields: [field("Пароль двухэтапной аутентификации", pwd, hint ? `Подсказка: ${hint}` : undefined)],
+    button: "Войти",
+    busyText: "Проверяю пароль…",
+    onSubmit: async () => {
+      if (!pwd.value) throw new Error("Введите пароль.");
+      await withTimeout(submitPassword(client!, creds, pwd.value));
+      showMain();
+    },
+  });
 }
 
-function humanAuthError(code: string): string {
-  if (code.includes("PHONE_CODE_INVALID")) return "Неверный код, попробуйте ещё раз.";
-  if (code.includes("PHONE_CODE_EXPIRED")) return "Код устарел. Перезапустите вход.";
-  if (code.includes("PASSWORD_HASH_INVALID")) return "Неверный пароль.";
-  if (code.includes("PHONE_NUMBER_INVALID")) return "Неверный номер телефона.";
-  if (code.includes("API_ID_INVALID")) return "Неверные api_id / api_hash.";
+function humanAuthError(e: unknown): string {
+  const code = (e as { errorMessage?: string })?.errorMessage || (e as Error)?.message || String(e);
+  const map: [string, string][] = [
+    ["CONNECT_TIMEOUT", "Telegram не ответил за 25 секунд. Проверьте интернет или VPN и попробуйте ещё раз."],
+    ["API_ID_INVALID", "Неверные api_id или api_hash. Скопируйте их заново с my.telegram.org."],
+    ["API_ID_PUBLISHED_FLOOD", "Этот api_id заблокирован Telegram. Создайте новое приложение на my.telegram.org."],
+    ["PHONE_NUMBER_INVALID", "Telegram не принял номер. Введите его с кодом страны, например +79991234567."],
+    ["PHONE_NUMBER_BANNED", "Этот номер заблокирован в Telegram."],
+    ["PHONE_NUMBER_FLOOD", "Слишком много попыток входа с этого номера. Попробуйте позже."],
+    ["PHONE_CODE_INVALID", "Неверный код, попробуйте ещё раз."],
+    ["PHONE_CODE_EXPIRED", "Код устарел. Вернитесь назад и запросите новый."],
+    ["PASSWORD_HASH_INVALID", "Неверный пароль."],
+
+  ];
+  for (const [k, v] of map) if (code.includes(k)) return v;
+  const secs = (e as { seconds?: number })?.seconds ?? Number(/FLOOD_WAIT_(\d+)/.exec(code)?.[1]);
+  if (secs) return `Telegram просит подождать ${Math.ceil(secs / 60)} мин перед следующей попыткой.`;
   return code;
-}
-
-function retryButton() {
-  const b = h("button", { textContent: "Попробовать снова" });
-  b.onclick = () => void startLogin();
-  return b;
 }
 
 /* ---------- Шаг 3: поиск и удаление ---------- */
@@ -173,7 +219,7 @@ function showMain() {
   logout.onclick = async () => {
     await signOut(client);
     client = null;
-    void startLogin();
+    void boot();
   };
 
   findBtn.onclick = () => {
@@ -391,4 +437,4 @@ tg?.expand();
 tg?.disableVerticalSwipes?.();
 if (tg) document.documentElement.classList.add("tg");
 console.info(`TgCleaner: параллельность ${CONCURRENCY}`);
-void startLogin();
+void boot();
