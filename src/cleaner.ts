@@ -9,8 +9,8 @@ import { Api, TelegramClient } from "telegram";
 import type { Dialog } from "telegram/tl/custom/dialog";
 import { chunk, isBeforeCutoff, matches, type Mode } from "./match";
 import { runPool } from "./pool";
-import { applyServerCheck, fullPassStart, mergeMessages, planChat, withoutIds, type CachedMessage } from "./cachePlan";
-import { ensureOwner, getAllChats, putChat, putMeta } from "./cache";
+import { applyServerCheck, fullPassStart, mergeMessages, planChat, withoutIds, type CachedMessage, type ChatCache } from "./cachePlan";
+import { ensureOwner, getAllChats, putChat, putMeta, type CacheMeta } from "./cache";
 import { explainError, floodWaitSeconds } from "./errors";
 
 /** Сколько чатов обрабатывать одновременно. Больше — быстрее, но чаще FLOOD_WAIT. */
@@ -41,6 +41,11 @@ export interface Progress {
 type ProgressFn = (p: Progress) => void;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Обрывает ожидание, если операция не завершилась за отведённое время. */
+function timeLimit<T>(p: Promise<T>, ms: number): Promise<T> {
+  return Promise.race([p, new Promise<never>((_, rej) => setTimeout(() => rej(new Error("TIMEOUT")), ms))]);
+}
 
 /** Выполняет запрос, а при FLOOD_WAIT ждёт ровно указанное время и повторяет тот же запрос. */
 async function withFlood<T>(fn: () => Promise<T>, onWait: (s: number) => void): Promise<T> {
@@ -226,6 +231,36 @@ function toInputChannel(peer: Api.InputPeerChannel): Api.InputChannel {
   return new Api.InputChannel({ channelId: peer.channelId, accessHash: peer.accessHash });
 }
 
+/**
+ * Загружает список всех диалогов (основной список и архив) постранично.
+ * Если Telegram просит паузу, GramJS ждёт и повторяет ту же страницу, а не начинает список заново:
+ * раньше пауза перезапускала загрузку с нуля, и на больших аккаунтах она могла не закончиться никогда.
+ */
+async function loadDialogs(client: TelegramClient, onCount: (n: number) => void): Promise<Dialog[]> {
+  const prevThreshold = client.floodSleepThreshold;
+  client.floodSleepThreshold = 24 * 3600;
+  const byId = new Map<string, Dialog>();
+  let repeats = 0;
+  try {
+    // Без folder GramJS возвращает все диалоги: основной список и архив.
+    for await (const d of client.iterDialogs({})) {
+      const id = d.id?.toString() ?? `${d.title}`;
+      if (byId.has(id)) {
+        // Защита от зацикливания постраничной загрузки: одни и те же чаты подряд — значит, список кончился.
+        if (++repeats > 200) break;
+        continue;
+      }
+      repeats = 0;
+      byId.set(id, d);
+      if (byId.size % 20 === 0) onCount(byId.size);
+    }
+  } finally {
+    client.floodSleepThreshold = prevThreshold;
+  }
+  onCount(byId.size);
+  return [...byId.values()];
+}
+
 export interface ScanOptions {
   /** Игнорировать кэш и загрузить всё заново. */
   full: boolean;
@@ -256,13 +291,26 @@ export async function scan(
   };
 
   const me = await client.getMe();
-  const meta = await ensureOwner(me.id.toString());
-  const pass = fullPassStart(meta, cutoff, opts.full);
-  if (pass.isNew) await putMeta({ ...meta, fullPassStart: pass.start });
-  const cache = await getAllChats();
+  // Кэш необязателен: если хранилище браузера недоступно или зависло, ищем без него.
+  let meta: CacheMeta = { userId: me.id.toString() };
+  let cache = new Map<string, ChatCache>();
+  let cacheOk = true;
+  try {
+    meta = await timeLimit(ensureOwner(me.id.toString()), 5000);
+    cache = await timeLimit(getAllChats(), 10000);
+  } catch {
+    cacheOk = false;
+  }
+  const pass = fullPassStart(meta, cutoff, opts.full || !cacheOk);
+  const save = async (entry: ChatCache) => {
+    if (cacheOk) await putChat(entry).catch(() => {});
+  };
+  if (pass.isNew && cacheOk) await putMeta({ ...meta, fullPassStart: pass.start }).catch(() => {});
 
-  // Без folder GramJS возвращает все диалоги: основной список и архив.
-  const dialogs = (await withFlood(() => client.getDialogs({}), onWait)).filter(canHaveMyMessages);
+  const dialogs = (await loadDialogs(client, (n) => {
+    state.current = `загрузка списка чатов: ${n}`;
+    report();
+  })).filter(canHaveMyMessages);
   state.chatsTotal = dialogs.length;
   report();
 
@@ -317,7 +365,7 @@ export async function scan(
 
       res.ids = messages.filter(isMatch).map((m) => m[0]);
       if (plan.kind !== "skip" || stale.length) {
-        await putChat({ key, syncedUntil: Math.max(cutoff, entry?.syncedUntil ?? 0), topSeen, messages });
+        await save({ key, syncedUntil: Math.max(cutoff, entry?.syncedUntil ?? 0), topSeen, messages });
       }
     } catch (err) {
       res.error = explainError(err);
@@ -330,7 +378,7 @@ export async function scan(
 
   // Проход завершён: все чаты обновлены после его начала.
   const wasFull = pass.start > 0;
-  if (wasFull) await putMeta({ ...meta, fullPassStart: pass.start, lastFullScan: pass.start });
+  if (wasFull && cacheOk) await putMeta({ ...meta, fullPassStart: pass.start, lastFullScan: pass.start }).catch(() => {});
   return { results, fullScan: wasFull, fromCache };
 }
 
@@ -345,7 +393,7 @@ export async function deleteFound(client: TelegramClient, chats: ChatResult[], o
   };
   const report = () => onProgress({ ...state });
   report();
-  const cache = await getAllChats();
+  const cache = await timeLimit(getAllChats(), 10000).catch(() => new Map<string, ChatCache>());
 
   await runPool(work, CONCURRENCY, async (chat) => {
     state.current = chat.title;
