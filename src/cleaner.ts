@@ -9,7 +9,7 @@ import { Api, TelegramClient } from "telegram";
 import type { Dialog } from "telegram/tl/custom/dialog";
 import { chunk, isBeforeCutoff, matches, type Mode } from "./match";
 import { runPool } from "./pool";
-import { applyServerCheck, mergeMessages, needsFullRescan, planChat, withoutIds, type CachedMessage } from "./cachePlan";
+import { applyServerCheck, fullPassStart, mergeMessages, planChat, withoutIds, type CachedMessage } from "./cachePlan";
 import { ensureOwner, getAllChats, putChat, putMeta } from "./cache";
 import { explainError, floodWaitSeconds } from "./errors";
 
@@ -132,6 +132,64 @@ async function fetchOwn(
   return out;
 }
 
+/** Сколько страниц ленты читать в чатах, где по id нельзя заранее оценить число новых сообщений. */
+const HISTORY_MAX_PAGES = 3;
+
+/**
+ * Дочитывает ленту чата после сообщения fromId (messages.getHistory — запрос с мягкими лимитами,
+ * в отличие от поиска) и возвращает из неё мои сообщения с текстом.
+ * Возвращает null, если новых сообщений больше HISTORY_MAX_PAGES страниц: тогда дешевле поиск.
+ */
+async function fetchNewHistory(
+  client: TelegramClient,
+  peer: Api.TypeInputPeer,
+  fromId: number,
+  cutoff: number,
+  isSelf: boolean,
+  onWait: (s: number) => void,
+): Promise<{ own: CachedMessage[]; topSeen?: number } | null> {
+  const own: CachedMessage[] = [];
+  let topSeen: number | undefined;
+  let offsetId = 0;
+  for (let pageNo = 0; ; pageNo++) {
+    if (pageNo >= HISTORY_MAX_PAGES) return null;
+    const page = await withFlood(
+      () =>
+        client.invoke(
+          new Api.messages.GetHistory({
+            peer,
+            offsetId,
+            offsetDate: 0,
+            addOffset: 0,
+            limit: PAGE_SIZE,
+            maxId: 0,
+            minId: fromId,
+            hash: bigInt(0),
+          }),
+        ),
+      onWait,
+    );
+    if (page instanceof Api.messages.MessagesNotModified) break;
+    const msgs = page.messages;
+    if (msgs.length === 0) break;
+    for (const m of msgs) {
+      if (m.id <= fromId) continue;
+      const date = (m as { date?: number }).date ?? 0;
+      if (!isBeforeCutoff(date, cutoff)) continue;
+      topSeen = Math.max(topSeen ?? 0, m.id);
+      if (!(m instanceof Api.Message)) continue;
+      // В «Избранном» все сообщения — мои, в остальных чатах смотрим на флаг out.
+      const text = textOf(m);
+      if (text && (m.out || isSelf)) own.push([m.id, m.date, text]);
+    }
+    if (page instanceof Api.messages.Messages) break;
+    const lastId = msgs[msgs.length - 1].id;
+    if (lastId === offsetId || lastId <= fromId + 1) break;
+    offsetId = lastId;
+  }
+  return { own, topSeen };
+}
+
 /**
  * Сверяет сообщения из кэша с сервером: возвращает актуальный текст для каждого id
  * или null, если сообщения уже нет. Нужна, чтобы не удалить то, что было отредактировано.
@@ -199,7 +257,8 @@ export async function scan(
 
   const me = await client.getMe();
   const meta = await ensureOwner(me.id.toString());
-  const full = needsFullRescan(meta.lastFullScan, cutoff, opts.full);
+  const pass = fullPassStart(meta, cutoff, opts.full);
+  if (pass.isNew) await putMeta({ ...meta, fullPassStart: pass.start });
   const cache = await getAllChats();
 
   // Без folder GramJS возвращает все диалоги: основной список и архив.
@@ -217,16 +276,38 @@ export async function scan(
     report();
     try {
       const entry = cache.get(key);
-      const plan = planChat(entry, d.date, full);
+      const top = d.dialog instanceof Api.Dialog ? d.dialog.topMessage : (d.message?.id ?? 0);
+      const isSelf = d.entity instanceof Api.User && !!d.entity.self;
+      const plan = planChat(
+        entry,
+        { topId: top, lastDate: d.date, sequentialIds: d.inputEntity instanceof Api.InputPeerChannel },
+        pass.start,
+      );
       let messages: CachedMessage[];
+      let topSeen = entry?.topSeen;
       const freshIds = new Set<number>();
+
       if (plan.kind === "skip") {
         fromCache++;
         messages = entry!.messages;
       } else {
-        const fresh = await fetchOwn(client, d.inputEntity, cutoff, plan.kind === "incremental" ? plan.minId : 0, onWait);
+        let fresh: CachedMessage[] | null = null;
+        if (plan.kind === "history") {
+          // Лёгкий путь: дочитываем ленту чата от известного места. Если новых сообщений
+          // неожиданно много, переключаемся на поиск только своих.
+          const h = await fetchNewHistory(client, d.inputEntity, plan.fromId, cutoff, isSelf, onWait);
+          if (h) {
+            fresh = h.own;
+            topSeen = h.topSeen ?? topSeen;
+          }
+        }
+        if (!fresh) {
+          const minId = plan.kind === "full" ? 0 : entry!.messages.reduce((m, [id]) => Math.max(m, id), 0);
+          fresh = await fetchOwn(client, d.inputEntity, cutoff, minId, onWait);
+          topSeen = d.date < cutoff ? top : plan.kind === "full" ? undefined : topSeen;
+        }
         for (const m of fresh) freshIds.add(m[0]);
-        messages = plan.kind === "incremental" ? mergeMessages(entry!.messages, fresh) : fresh;
+        messages = plan.kind === "full" ? fresh : mergeMessages(entry!.messages, fresh);
       }
 
       const isMatch = (m: CachedMessage) => isBeforeCutoff(m[1], cutoff) && matches(mode, query, m[2]);
@@ -235,7 +316,9 @@ export async function scan(
       if (stale.length) messages = applyServerCheck(messages, await checkOnServer(client, d.inputEntity, stale, onWait));
 
       res.ids = messages.filter(isMatch).map((m) => m[0]);
-      if (plan.kind !== "skip" || stale.length) await putChat({ key, syncedUntil: cutoff, messages });
+      if (plan.kind !== "skip" || stale.length) {
+        await putChat({ key, syncedUntil: Math.max(cutoff, entry?.syncedUntil ?? 0), topSeen, messages });
+      }
     } catch (err) {
       res.error = explainError(err);
     }
@@ -245,8 +328,10 @@ export async function scan(
     report();
   });
 
-  if (full) await putMeta({ ...meta, lastFullScan: cutoff });
-  return { results, fullScan: full, fromCache };
+  // Проход завершён: все чаты обновлены после его начала.
+  const wasFull = pass.start > 0;
+  if (wasFull) await putMeta({ ...meta, fullPassStart: pass.start, lastFullScan: pass.start });
+  return { results, fullScan: wasFull, fromCache };
 }
 
 export async function deleteFound(client: TelegramClient, chats: ChatResult[], onProgress: ProgressFn): Promise<void> {

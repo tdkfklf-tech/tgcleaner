@@ -10,31 +10,76 @@ export interface ChatCache {
   key: string;
   /** Отсечка поиска, на момент которой кэш чата полон: все мои сообщения раньше неё в нём есть. */
   syncedUntil: number;
+  /**
+   * id последнего сообщения чата (от кого угодно), которое уже учтено в кэше.
+   * Если верхнее сообщение чата не новее, в чате ничего не происходило и запросы не нужны.
+   */
+  topSeen?: number;
   messages: CachedMessage[];
 }
 
 /** Через сколько дней кэш перестаёт считаться надёжным и запускается полный проход. */
 export const FULL_RESCAN_DAYS = 7;
 
-export type ChatPlan = { kind: "skip" } | { kind: "incremental"; minId: number } | { kind: "full" };
+export type ChatPlan =
+  | { kind: "skip" }
+  | { kind: "history"; fromId: number; ownMinId: number }
+  | { kind: "incremental"; minId: number }
+  | { kind: "full" };
+
+/** Если новых сообщений в чате больше этого числа, дешевле искать только свои через поиск. */
+export const HISTORY_LIMIT = 300;
+
+export interface DialogState {
+  /** id верхнего сообщения чата. */
+  topId: number;
+  /** Дата верхнего сообщения. */
+  lastDate: number;
+  /** id сообщений в чате идут подряд (супергруппы и каналы), и разницу можно считать числом новых. */
+  sequentialIds: boolean;
+}
 
 /**
  * Решает, что делать с чатом.
- * skip        — после прошлой синхронизации в чате не было новых сообщений, хватает кэша;
- * incremental — догрузить только сообщения новее последнего известного id;
- * full        — загрузить всё заново (кэша нет или запрошена полная проверка).
+ * skip        — в чате нет ничего нового с прошлой синхронизации, хватает кэша;
+ * history     — новых сообщений немного: дочитать ленту чата от известного места (лёгкий запрос
+ *               с мягкими лимитами) и взять из неё свои сообщения;
+ * incremental — новых сообщений много: найти через поиск только свои, новее последнего известного id;
+ * full        — загрузить всё заново (кэша нет или он не относится к текущему полному проходу).
+ * validSince  — кэш чата годится, только если он обновлён не раньше этого момента (начало полного прохода).
  */
-export function planChat(entry: ChatCache | undefined, lastMessageDate: number, full: boolean): ChatPlan {
-  if (full || !entry) return { kind: "full" };
-  if (lastMessageDate < entry.syncedUntil) return { kind: "skip" };
-  const maxId = entry.messages.reduce((m, [id]) => Math.max(m, id), 0);
-  return { kind: "incremental", minId: maxId };
+export function planChat(entry: ChatCache | undefined, d: DialogState, validSince: number): ChatPlan {
+  if (!entry || entry.syncedUntil < validSince) return { kind: "full" };
+  const ownMinId = entry.messages.reduce((m, [id]) => Math.max(m, id), 0);
+  if (entry.topSeen !== undefined) {
+    if (d.topId <= entry.topSeen) return { kind: "skip" };
+    if (!d.sequentialIds || d.topId - entry.topSeen <= HISTORY_LIMIT) {
+      return { kind: "history", fromId: entry.topSeen, ownMinId };
+    }
+    return { kind: "incremental", minId: ownMinId };
+  }
+  if (d.lastDate < entry.syncedUntil) return { kind: "skip" };
+  return { kind: "incremental", minId: ownMinId };
 }
 
-/** Нужен ли полный проход по всем чатам: его просили явно или кэш старше FULL_RESCAN_DAYS. */
-export function needsFullRescan(lastFullScan: number | undefined, now: number, forced: boolean): boolean {
-  if (forced || !lastFullScan) return true;
-  return now - lastFullScan > FULL_RESCAN_DAYS * 24 * 3600;
+/**
+ * Полный проход: с какого момента кэш считается действительным.
+ * Новый проход начинается по кнопке или если прошлый завершился больше FULL_RESCAN_DAYS назад.
+ * Незавершённый проход (например, прерванный первый поиск) продолжается, а не начинается заново:
+ * чаты, уже пройденные в нём, повторно не загружаются.
+ */
+export function fullPassStart(
+  meta: { lastFullScan?: number; fullPassStart?: number },
+  now: number,
+  forced: boolean,
+): { start: number; isNew: boolean } {
+  if (forced) return { start: now, isNew: true };
+  const inProgress = meta.fullPassStart !== undefined && meta.fullPassStart > (meta.lastFullScan ?? -1);
+  if (inProgress) return { start: meta.fullPassStart!, isNew: false };
+  if (meta.lastFullScan !== undefined && now - meta.lastFullScan <= FULL_RESCAN_DAYS * 24 * 3600) {
+    return { start: 0, isNew: false }; // проход не нужен: годится любой кэш
+  }
+  return { start: now, isNew: true };
 }
 
 /** Добавляет новые сообщения к кэшу, заменяя записи с тем же id. */

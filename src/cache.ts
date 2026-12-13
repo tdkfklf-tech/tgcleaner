@@ -11,6 +11,8 @@ const META = "meta";
 export interface CacheMeta {
   userId: string;
   lastFullScan?: number;
+  /** Начало текущего (возможно, незавершённого) полного прохода. */
+  fullPassStart?: number;
 }
 
 let dbPromise: Promise<IDBDatabase> | null = null;
