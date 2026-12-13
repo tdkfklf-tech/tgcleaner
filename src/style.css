@@ -60,3 +60,4 @@ label.check input { width: 18px; height: 18px; margin: 0; }
 button.secondary { background: transparent; color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
 img.qr { display: block; width: 240px; max-width: 100%; aspect-ratio: 1; margin: 6px auto; background: #fff; border-radius: 12px; image-rendering: pixelated; }
 img.qr:not([src]) { visibility: hidden; }
+code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 13px; word-break: break-all; }

@@ -357,6 +357,34 @@ function showMain() {
       findBtn,
     ),
     h("div", { class: "row" }, logout, resetCache),
+    apiKeysBlock(),
+  );
+}
+
+/** Показывает, какие api_id и api_hash сейчас сохранены на устройстве. api_hash скрыт, пока не нажать «Показать». */
+function apiKeysBlock() {
+  const creds = loadApiCreds();
+  if (!creds) return h("p", { class: "hint", textContent: "API-ключи не сохранены." });
+  const masked = `${creds.apiHash.slice(0, 4)}${"•".repeat(24)}${creds.apiHash.slice(-4)}`;
+  const hashText = h("code", { textContent: masked });
+  const toggle = h("button", { class: "ghost", textContent: "Показать" });
+  let shown = false;
+  toggle.onclick = () => {
+    shown = !shown;
+    hashText.textContent = shown ? creds.apiHash : masked;
+    toggle.textContent = shown ? "Скрыть" : "Показать";
+  };
+  return h(
+    "details",
+    { class: "card" },
+    h("summary", { textContent: "API-ключи на этом устройстве" }),
+    h("div", { class: "row" }, h("span", { textContent: "api_id" }), h("code", { textContent: String(creds.apiId) })),
+    h("div", { class: "row" }, h("span", { textContent: "api_hash" }), hashText),
+    toggle,
+    h("p", {
+      class: "hint",
+      textContent: "Чтобы сменить ключи, выйдите из аккаунта и введите новые на экране входа.",
+    }),
   );
 }
 
