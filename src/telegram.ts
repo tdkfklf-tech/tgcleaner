@@ -4,6 +4,7 @@
  */
 import { Api, TelegramClient } from "telegram";
 import { StringSession } from "telegram/sessions";
+import { Raw } from "telegram/events";
 
 const KEY_SESSION = "tgcleaner.session";
 const KEY_API = "tgcleaner.api";
@@ -88,6 +89,79 @@ export async function submitPassword(client: TelegramClient, creds: ApiCreds, pa
     throw failure ?? err;
   }
   persistSession(client);
+}
+
+/** Флаг отмены для входа по QR (пользователь нажал «Назад»). */
+export interface Cancel {
+  cancelled: boolean;
+}
+
+/** Ссылка для QR-кода в формате, который понимает сканер Telegram. */
+export function loginUrl(token: Uint8Array): string {
+  let bin = "";
+  for (const b of token) bin += String.fromCharCode(b);
+  const b64url = btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  return `tg://login?token=${b64url}`;
+}
+
+/**
+ * Вход по QR-коду. Показывает код через onToken и ждёт, пока его отсканируют в Telegram
+ * на другом устройстве. Код живёт около 30 секунд и обновляется сам.
+ * Возвращает "password", если на аккаунте включена двухэтапная аутентификация.
+ */
+export async function qrSignIn(
+  client: TelegramClient,
+  creds: ApiCreds,
+  onToken: (url: string) => void,
+  cancel: Cancel,
+): Promise<"ok" | "password"> {
+  // Telegram присылает UpdateLoginToken, когда код отсканирован: тогда проверяем сразу, не дожидаясь таймера.
+  let wake: () => void = () => {};
+  const handler = (u: unknown) => {
+    if (u instanceof Api.UpdateLoginToken) wake();
+  };
+  const event = new Raw({});
+  client.addEventHandler(handler, event);
+  const pause = (ms: number) =>
+    new Promise<void>((r) => {
+      const t = setTimeout(r, ms);
+      wake = () => {
+        clearTimeout(t);
+        r();
+      };
+    });
+
+  try {
+    for (;;) {
+      if (cancel.cancelled) throw new Error("QR_CANCELLED");
+      let res: Api.auth.TypeLoginToken;
+      try {
+        res = await client.invoke(new Api.auth.ExportLoginToken({ apiId: creds.apiId, apiHash: creds.apiHash, exceptIds: [] }));
+        if (res instanceof Api.auth.LoginTokenMigrateTo) {
+          // Аккаунт живёт в другом дата-центре: переключаемся и подтверждаем токен там.
+          await client._switchDC(res.dcId);
+          res = await client.invoke(new Api.auth.ImportLoginToken({ token: res.token }));
+        }
+      } catch (err) {
+        if ((err as { errorMessage?: string }).errorMessage === "SESSION_PASSWORD_NEEDED") return "password";
+        throw err;
+      }
+      if (res instanceof Api.auth.LoginTokenSuccess) {
+        if (res.authorization instanceof Api.auth.AuthorizationSignUpRequired) {
+          throw new Error("Этот аккаунт не зарегистрирован в Telegram");
+        }
+        persistSession(client);
+        return "ok";
+      }
+      if (res instanceof Api.auth.LoginToken) {
+        onToken(loginUrl(res.token));
+        const left = res.expires * 1000 - Date.now();
+        await pause(Math.min(30000, Math.max(5000, left)));
+      }
+    }
+  } finally {
+    client.removeEventHandler(handler, event);
+  }
 }
 
 /** Подсказка к паролю 2FA, если пользователь её задал. */

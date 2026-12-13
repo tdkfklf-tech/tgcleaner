@@ -12,6 +12,7 @@
   "dependencies": {
     "buffer": "6.0.3",
     "path-browserify": "1.0.1",
+    "qrcode-generator": "2.0.4",
     "telegram": "2.26.22"
   },
   "devDependencies": {

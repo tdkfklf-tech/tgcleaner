@@ -15,9 +15,12 @@ import {
   signOut,
   submitCode,
   submitPassword,
+  qrSignIn,
   type ApiCreds,
+  type Cancel,
 } from "./telegram";
 import { tg, keepAwake } from "./platform";
+import qrcode from "qrcode-generator";
 
 const app = document.getElementById("app")!;
 let client: TelegramClient | null = null;
@@ -115,6 +118,15 @@ function showLoginForm() {
   const apiId = h("input", { inputMode: "numeric", autocomplete: "off", value: saved ? String(saved.apiId) : "" });
   const apiHash = h("input", { autocomplete: "off", value: saved?.apiHash ?? "" });
   const phone = h("input", { type: "tel", autocomplete: "tel", placeholder: "+79991234567" });
+  const qrButton = h("button", { class: "secondary", textContent: "Войти по QR-коду" });
+  const qrErr = h("div", { class: "error" });
+  qrButton.onclick = () => {
+    try {
+      showQrLogin(readCreds(apiId, apiHash));
+    } catch (e) {
+      qrErr.textContent = (e as Error).message;
+    }
+  };
 
   formCard({
     fields: [
@@ -129,20 +141,98 @@ function showLoginForm() {
     button: "Получить код",
     busyText: "Отправляю код…",
     onSubmit: async () => {
-      const creds = { apiId: Number(apiId.value.trim()), apiHash: apiHash.value.trim() };
+      const creds = readCreds(apiId, apiHash);
       const number = phone.value.replace(/[\s()-]/g, "");
-      if (!Number.isInteger(creds.apiId) || creds.apiId <= 0) throw new Error("api_id должен быть числом.");
-      if (!/^[0-9a-f]{32}$/i.test(creds.apiHash)) throw new Error("api_hash должен состоять из 32 символов (0-9, a-f).");
       if (!/^\+?\d{7,15}$/.test(number)) throw new Error("Проверьте номер телефона: только цифры и плюс в начале.");
-      saveApiCreds(creds);
-      // Новый клиент на случай, если api_id/api_hash поменялись.
-      await client?.disconnect().catch(() => {});
-      client = createClient(creds);
-      const c = client;
+      const c = await freshClient(creds);
       const { phoneCodeHash, isCodeViaApp } = await withTimeout(c.connect().then(() => requestCode(c, creds, number)));
       showCodeForm(creds, number, phoneCodeHash, isCodeViaApp);
     },
+    extra: [qrButton, qrErr],
   });
+}
+
+/** Проверяет и сохраняет api_id / api_hash из полей формы. */
+function readCreds(apiId: HTMLInputElement, apiHash: HTMLInputElement): ApiCreds {
+  const creds = { apiId: Number(apiId.value.trim()), apiHash: apiHash.value.trim() };
+  if (!Number.isInteger(creds.apiId) || creds.apiId <= 0) throw new Error("api_id должен быть числом.");
+  if (!/^[0-9a-f]{32}$/i.test(creds.apiHash)) throw new Error("api_hash должен состоять из 32 символов (0-9, a-f).");
+  saveApiCreds(creds);
+  return creds;
+}
+
+/** Новый клиент на случай, если api_id/api_hash поменялись. */
+async function freshClient(creds: ApiCreds): Promise<TelegramClient> {
+  await client?.disconnect().catch(() => {});
+  client = createClient(creds);
+  return client;
+}
+
+/** Вход по QR-коду: код сканируется в Telegram на другом устройстве. */
+function showQrLogin(creds: ApiCreds) {
+  const cancel: Cancel = { cancelled: false };
+  const img = h("img", { class: "qr", alt: "QR-код для входа" });
+  const status = h("p", { class: "hint", textContent: "Подключение к Telegram…" });
+  const err = h("div", { class: "error" });
+  const back = h("button", { class: "ghost", textContent: "← Войти по номеру телефона" });
+  back.onclick = () => {
+    cancel.cancelled = true;
+    showLoginForm();
+  };
+  screen(
+    h(
+      "div",
+      { class: "card" },
+      h("div", { textContent: "Вход по QR-коду" }),
+      h("p", {
+        class: "hint",
+        textContent:
+          "Откройте Telegram на другом устройстве, где вы уже вошли: Настройки → Устройства → Подключить устройство, и наведите камеру на код.",
+      }),
+      img,
+      status,
+      err,
+    ),
+    back,
+  );
+
+  // Если за 25 секунд не пришёл ни один код, Telegram недоступен: сообщаем, а не крутим загрузку вечно.
+  let gotToken = false;
+  const noNetwork = setTimeout(() => {
+    if (gotToken || cancel.cancelled) return;
+    cancel.cancelled = true;
+    err.textContent = humanAuthError(new Error("CONNECT_TIMEOUT"));
+    status.textContent = "";
+  }, 25000);
+
+  void (async () => {
+    try {
+      const c = await freshClient(creds);
+      await withTimeout(c.connect());
+      const r = await qrSignIn(
+        c,
+        creds,
+        (url) => {
+          gotToken = true;
+          const qr = qrcode(0, "M");
+          qr.addData(url);
+          qr.make();
+          img.src = qr.createDataURL(6, 2);
+          status.textContent = "Код обновляется автоматически каждые 30 секунд.";
+        },
+        cancel,
+      );
+      if (cancel.cancelled) return;
+      if (r === "ok") showMain();
+      else await showPasswordForm(creds);
+    } catch (e) {
+      if (cancel.cancelled || (e as Error)?.message === "QR_CANCELLED") return;
+      err.textContent = humanAuthError(e);
+      status.textContent = "";
+    } finally {
+      clearTimeout(noNetwork);
+    }
+  })();
 }
 
 function showCodeForm(creds: ApiCreds, phone: string, phoneCodeHash: string, viaApp: boolean) {
