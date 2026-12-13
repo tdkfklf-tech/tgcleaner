@@ -33,7 +33,22 @@ export function matches(mode: Mode, query: string, text: string | undefined | nu
   const t = normalize(text);
   const q = normalize(query);
   if (!t || !q) return false;
-  return mode === "exact" ? t === q : t.includes(q);
+  if (mode === "exact") return t === q;
+  if (t.includes(q)) return true;
+  // Номера, IBAN, телефоны и коды часто пишут по-разному: с пробелами, дефисами, точками или слэшами
+  // («DE89 3704 0044…», «+7 999 123-45-67»). Если в запросе есть хотя бы 4 цифры, сравниваем и без этих знаков.
+  if (isCodeLike(q)) return compact(t).includes(compact(q));
+  return false;
+}
+
+/** Запрос похож на номер или код: в нём не меньше 4 цифр. */
+export function isCodeLike(q: string): boolean {
+  return (q.match(/\d/g)?.length ?? 0) >= 4;
+}
+
+/** Убирает разделители, которыми обычно разбивают номера. */
+function compact(s: string): string {
+  return s.replace(/[\s\-–—.\/()+_]/g, "");
 }
 
 /** Сообщение учитывается, только если отправлено строго раньше отсечки (секунды Unix, время сервера). */
