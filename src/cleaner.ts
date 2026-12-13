@@ -9,6 +9,7 @@ import { Api, TelegramClient } from "telegram";
 import type { Dialog } from "telegram/tl/custom/dialog";
 import { chunk, isBeforeCutoff, matches, type Mode } from "./match";
 import { runPool } from "./pool";
+import { inScope, isEverywhere, type ChatInfo, type ChatKind, type Scope } from "./scope";
 import { applyServerCheck, fullPassStart, mergeMessages, planChat, withoutIds, type CachedMessage, type ChatCache } from "./cachePlan";
 import { ensureOwner, getAllChats, putChat, putMeta, type CacheMeta } from "./cache";
 import { explainError, floodWaitSeconds } from "./errors";
@@ -236,7 +237,7 @@ function toInputChannel(peer: Api.InputPeerChannel): Api.InputChannel {
  * Если Telegram просит паузу, GramJS ждёт и повторяет ту же страницу, а не начинает список заново:
  * раньше пауза перезапускала загрузку с нуля, и на больших аккаунтах она могла не закончиться никогда.
  */
-async function loadDialogs(client: TelegramClient, onCount: (n: number) => void): Promise<Dialog[]> {
+export async function loadDialogs(client: TelegramClient, onCount: (n: number) => void): Promise<Dialog[]> {
   const prevThreshold = client.floodSleepThreshold;
   client.floodSleepThreshold = 24 * 3600;
   const byId = new Map<string, Dialog>();
@@ -264,6 +265,17 @@ async function loadDialogs(client: TelegramClient, onCount: (n: number) => void)
 export interface ScanOptions {
   /** Игнорировать кэш и загрузить всё заново. */
   full: boolean;
+  /** Где искать. */
+  scope: Scope;
+}
+
+/** Ключ, тип и признак архива чата — для фильтра «где искать». */
+export function chatInfo(d: Dialog): ChatInfo {
+  const e = d.entity;
+  let kind: ChatKind = "groups";
+  if (e instanceof Api.User) kind = e.self ? "saved" : e.bot ? "bots" : "private";
+  else if (e instanceof Api.Channel && e.broadcast) kind = "channels";
+  return { key: d.id?.toString() ?? `${d.title}`, kind, archived: d.archived || d.folderId === 1 };
 }
 
 export interface ScanSummary {
@@ -310,7 +322,7 @@ export async function scan(
   const dialogs = (await loadDialogs(client, (n) => {
     state.current = `загрузка списка чатов: ${n}`;
     report();
-  })).filter(canHaveMyMessages);
+  })).filter((d) => canHaveMyMessages(d) && inScope(chatInfo(d), opts.scope));
   state.chatsTotal = dialogs.length;
   report();
 
@@ -318,7 +330,7 @@ export async function scan(
   let fromCache = 0;
 
   await runPool(dialogs, CONCURRENCY, async (d) => {
-    const key = d.id?.toString() ?? String(d.title);
+    const key = chatInfo(d).key;
     const res: ChatResult = { key, title: titleOf(d), peer: d.inputEntity, ids: [], deleted: 0 };
     state.current = res.title;
     report();
@@ -376,8 +388,9 @@ export async function scan(
     report();
   });
 
-  // Проход завершён: все чаты обновлены после его начала.
-  const wasFull = pass.start > 0;
+  // Проход завершён, только если искали везде: тогда все чаты обновлены после его начала.
+  // Поиск по части чатов продолжает проход, но не закрывает его.
+  const wasFull = pass.start > 0 && isEverywhere(opts.scope);
   if (wasFull && cacheOk) await putMeta({ ...meta, fullPassStart: pass.start, lastFullScan: pass.start }).catch(() => {});
   return { results, fullScan: wasFull, fromCache };
 }

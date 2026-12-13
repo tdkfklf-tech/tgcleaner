@@ -1,6 +1,6 @@
 import "./polyfills"; // должен идти первым: GramJS ждёт глобальный Buffer
 import type { TelegramClient } from "telegram";
-import { CONCURRENCY, deleteFound, scan, serverNow, type ChatResult, type Progress, type ScanSummary } from "./cleaner";
+import { CONCURRENCY, chatInfo, deleteFound, loadDialogs, scan, serverNow, type ChatResult, type Progress, type ScanSummary } from "./cleaner";
 import { cacheStats, clearCache } from "./cache";
 import { FULL_RESCAN_DAYS } from "./cachePlan";
 import type { Mode } from "./match";
@@ -21,6 +21,8 @@ import {
 } from "./telegram";
 import { tg, keepAwake } from "./platform";
 import qrcode from "qrcode-generator";
+import { Api } from "telegram";
+import { KIND_LABELS, loadScope, saveScope, type ChatKind, type Scope } from "./scope";
 
 const app = document.getElementById("app")!;
 let client: TelegramClient | null = null;
@@ -296,15 +298,22 @@ function humanAuthError(e: unknown): string {
 
 /* ---------- Шаг 3: поиск и удаление ---------- */
 
+/** Состояние формы поиска сохраняется при переходе к выбору чатов и обратно. */
+let scope: Scope = loadScope();
+let draftQuery = "";
+let draftMode: Mode = "contains";
+
 function showMain() {
   persistSession(client!);
-  const query = h("textarea", { placeholder: "Текст, слово или фраза" });
+  const query = h("textarea", { placeholder: "Текст, слово или фраза", value: draftQuery });
+  query.oninput = () => (draftQuery = query.value);
   const modes = h(
     "div",
     { class: "modes" },
-    modeOption("contains", "По контексту", "фраза встречается в сообщении", true),
-    modeOption("exact", "Подстрочно", "сообщение совпадает полностью", false),
+    modeOption("contains", "По контексту", "фраза встречается в сообщении", draftMode === "contains"),
+    modeOption("exact", "Подстрочно", "сообщение совпадает полностью", draftMode === "exact"),
   );
+  modes.onchange = () => (draftMode = (modes.querySelector("input:checked") as HTMLInputElement).value as Mode);
   const findBtn = h("button", { textContent: "Найти" });
   const err = h("div", { class: "error" });
   const fullBox = h("input", { type: "checkbox" });
@@ -335,6 +344,10 @@ function showMain() {
       err.textContent = "Введите текст для поиска.";
       return;
     }
+    if (!scope.chats?.length && !Object.values(scope.kinds).some(Boolean)) {
+      err.textContent = "Выберите, где искать: хотя бы один тип чатов.";
+      return;
+    }
     const mode = (modes.querySelector("input:checked") as HTMLInputElement).value as Mode;
     void runScan(q, mode, fullBox.checked);
   };
@@ -346,10 +359,10 @@ function showMain() {
       h("label", { textContent: "Что удалить" }),
       query,
       modes,
+      scopeBlock(),
       h("p", {
         class: "hint",
-        textContent:
-          "Ищутся только ваши сообщения во всех чатах, включая архив. Удаляются у всех собеседников. Регистр букв не важен.",
+        textContent: "Ищутся только ваши сообщения. Удаляются у всех собеседников. Регистр букв не важен.",
       }),
       fullLabel,
       cacheInfo,
@@ -359,6 +372,97 @@ function showMain() {
     h("div", { class: "row" }, logout, resetCache),
     apiKeysBlock(),
   );
+}
+
+/** Блок «Где искать»: типы чатов, архив и ручной выбор конкретных чатов. */
+function scopeBlock() {
+  const wrap = h("div", { class: "field" }, h("label", { textContent: "Где искать" }));
+  if (scope.chats?.length) {
+    const reset = h("button", { class: "ghost", textContent: "Сбросить выбор" });
+    reset.onclick = () => {
+      scope.chats = undefined;
+      showMain();
+    };
+    const edit = h("button", { class: "ghost", textContent: "Изменить" });
+    edit.onclick = () => void showChatPicker();
+    wrap.append(h("div", { class: "row" }, h("span", { textContent: `Выбрано чатов: ${scope.chats.length}` }), edit), reset);
+    return wrap;
+  }
+  const chips = h("div", { class: "chips" });
+  for (const k of Object.keys(KIND_LABELS) as ChatKind[]) {
+    const box = h("input", { type: "checkbox", checked: scope.kinds[k] });
+    box.onchange = () => {
+      scope.kinds[k] = box.checked;
+      saveScope(scope);
+    };
+    chips.append(h("label", { class: "chip" }, box, h("span", { textContent: KIND_LABELS[k] })));
+  }
+  const arch = h("input", { type: "checkbox", checked: scope.archived });
+  arch.onchange = () => {
+    scope.archived = arch.checked;
+    saveScope(scope);
+  };
+  chips.append(h("label", { class: "chip" }, arch, h("span", { textContent: "Архив" })));
+  const pick = h("button", { class: "ghost", textContent: "Выбрать конкретные чаты…" });
+  pick.onclick = () => void showChatPicker();
+  wrap.append(chips, pick);
+  return wrap;
+}
+
+/** Экран выбора конкретных чатов: список всех диалогов с поиском по названию. */
+async function showChatPicker() {
+  const status = h("p", { class: "hint", textContent: "Загрузка списка чатов…" });
+  const cancel = h("button", { class: "ghost", textContent: "← Назад" });
+  cancel.onclick = () => showMain();
+  screen(h("div", { class: "card" }, status), cancel);
+
+  let dialogs: Awaited<ReturnType<typeof loadDialogs>>;
+  try {
+    dialogs = await loadDialogs(client!, (n) => (status.textContent = `Загрузка списка чатов: ${n}`));
+  } catch (e) {
+    status.textContent = "";
+    screen(h("div", { class: "card" }, h("div", { class: "error", textContent: humanAuthError(e) })), cancel);
+    return;
+  }
+
+  const selected = new Set(scope.chats ?? []);
+  const filter = h("input", { type: "search", placeholder: "Поиск по названию" });
+  const list = h("div", { class: "picklist" });
+  const done = h("button");
+  const updateDone = () => (done.textContent = selected.size ? `Готово: выбрано ${selected.size}` : "Готово");
+  const rows = dialogs.map((d) => {
+    const info = chatInfo(d);
+    const title = d.entity instanceof Api.User && d.entity.self ? "Избранное" : d.title || d.name || info.key;
+    const box = h("input", { type: "checkbox", checked: selected.has(info.key) });
+    box.onchange = () => {
+      if (box.checked) selected.add(info.key);
+      else selected.delete(info.key);
+      updateDone();
+    };
+    const row = h(
+      "label",
+      { class: "pick" },
+      box,
+      h("span", { textContent: title }),
+      h("small", { textContent: KIND_LABELS[info.kind] + (info.archived ? " · архив" : "") }),
+    );
+    return { row, text: title.toLocaleLowerCase() };
+  });
+  for (const r of rows) list.append(r.row);
+  filter.oninput = () => {
+    const q = filter.value.trim().toLocaleLowerCase();
+    for (const r of rows) r.row.hidden = !!q && !r.text.includes(q);
+  };
+  done.onclick = () => {
+    scope.chats = selected.size ? [...selected] : undefined;
+    showMain();
+  };
+  updateDone();
+  screen(
+    h("div", { class: "card" }, h("div", { textContent: `Выберите чаты (${dialogs.length})` }), filter, list, done),
+    cancel,
+  );
+  filter.focus();
 }
 
 /** Показывает, какие api_id и api_hash сейчас сохранены на устройстве. api_hash скрыт, пока не нажать «Показать». */
@@ -472,7 +576,7 @@ async function runScan(query: string, mode: Mode, full: boolean) {
     const summary = await busy(async () => {
       // Отсечка: точное время сервера Telegram в момент нажатия «Найти».
       const cutoff = await serverNow(client!);
-      return scan(client!, query, mode, cutoff, { full }, pv.update);
+      return scan(client!, query, mode, cutoff, { full, scope }, pv.update);
     });
     showFound(summary.results, summary);
   } catch (e) {

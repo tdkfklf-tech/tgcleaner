@@ -61,3 +61,17 @@ button.secondary { background: transparent; color: var(--accent); box-shadow: in
 img.qr { display: block; width: 240px; max-width: 100%; aspect-ratio: 1; margin: 6px auto; background: #fff; border-radius: 12px; image-rendering: pixelated; }
 img.qr:not([src]) { visibility: hidden; }
 code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 13px; word-break: break-all; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+label.chip {
+  display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 16px; font-size: 14px; color: var(--text);
+  border: 1px solid color-mix(in srgb, var(--hint) 40%, transparent); cursor: pointer;
+}
+label.chip input { margin: 0; }
+label.chip:has(input:checked) { border-color: var(--accent); }
+.picklist { max-height: 55vh; overflow-y: auto; display: flex; flex-direction: column; }
+label.pick {
+  display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 10px; padding: 8px 2px; color: var(--text); font-size: 15px;
+  border-top: 1px solid color-mix(in srgb, var(--hint) 20%, transparent);
+}
+label.pick small { color: var(--hint); font-size: 12px; }
+label.pick span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
