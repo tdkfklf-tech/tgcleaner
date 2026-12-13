@@ -9,6 +9,8 @@ import { Api, TelegramClient } from "telegram";
 import type { Dialog } from "telegram/tl/custom/dialog";
 import { chunk, isBeforeCutoff, matches, type Mode } from "./match";
 import { runPool } from "./pool";
+import { applyServerCheck, mergeMessages, needsFullRescan, planChat, withoutIds, type CachedMessage } from "./cachePlan";
+import { ensureOwner, getAllChats, putChat, putMeta } from "./cache";
 import { explainError, floodWaitSeconds } from "./errors";
 
 /** Сколько чатов обрабатывать одновременно. Больше — быстрее, но чаще FLOOD_WAIT. */
@@ -17,6 +19,8 @@ const PAGE_SIZE = 100;
 const DELETE_BATCH = 100;
 
 export interface ChatResult {
+  /** Ключ чата в кэше. */
+  key: string;
   title: string;
   peer: Api.TypeInputPeer;
   ids: number[];
@@ -79,70 +83,159 @@ function textOf(m: Api.TypeMessage): string | null {
   return m instanceof Api.Message ? m.message : null;
 }
 
+/** Загружает мои сообщения в чате (только с текстом) от minId и до отсечки. */
+async function fetchOwn(
+  client: TelegramClient,
+  peer: Api.TypeInputPeer,
+  cutoff: number,
+  minId: number,
+  onWait: (s: number) => void,
+): Promise<CachedMessage[]> {
+  const out: CachedMessage[] = [];
+  let offsetId = 0;
+  for (;;) {
+    const page = await withFlood(
+      () =>
+        client.invoke(
+          new Api.messages.Search({
+            peer,
+            q: "",
+            fromId: new Api.InputPeerSelf(),
+            filter: new Api.InputMessagesFilterEmpty(),
+            minDate: 0,
+            maxDate: cutoff, // сервер отдаёт сообщения не позже отсечки; строгую границу проверяем ниже
+            offsetId,
+            addOffset: 0,
+            limit: PAGE_SIZE,
+            maxId: 0,
+            minId,
+            hash: bigInt(0),
+          }),
+        ),
+      onWait,
+    );
+    if (page instanceof Api.messages.MessagesNotModified) break;
+    const msgs = page.messages;
+    if (msgs.length === 0) break;
+    for (const m of msgs) {
+      if (!(m instanceof Api.Message)) continue; // служебные сообщения не трогаем
+      const text = textOf(m);
+      if (text && isBeforeCutoff(m.date, cutoff)) out.push([m.id, m.date, text]);
+    }
+    // Тип messages.Messages означает, что сервер отдал всё сразу. В остальных случаях
+    // листаем до пустой страницы: Telegram иногда возвращает меньше limit, хотя сообщения ещё есть.
+    if (page instanceof Api.messages.Messages) break;
+    const lastId = msgs[msgs.length - 1].id;
+    if (lastId === offsetId) break;
+    offsetId = lastId;
+  }
+  return out;
+}
+
+/**
+ * Сверяет сообщения из кэша с сервером: возвращает актуальный текст для каждого id
+ * или null, если сообщения уже нет. Нужна, чтобы не удалить то, что было отредактировано.
+ */
+async function checkOnServer(
+  client: TelegramClient,
+  peer: Api.TypeInputPeer,
+  ids: number[],
+  onWait: (s: number) => void,
+): Promise<Map<number, CachedMessage | null>> {
+  const result = new Map<number, CachedMessage | null>();
+  for (const batch of chunk(ids, 100)) {
+    const id = batch.map((i) => new Api.InputMessageID({ id: i }));
+    const res = await withFlood(
+      () =>
+        peer instanceof Api.InputPeerChannel
+          ? client.invoke(new Api.channels.GetMessages({ channel: toInputChannel(peer), id }))
+          : client.invoke(new Api.messages.GetMessages({ id })),
+      onWait,
+    );
+    for (const i of batch) result.set(i, null);
+    if (res instanceof Api.messages.MessagesNotModified) continue;
+    for (const m of res.messages) {
+      if (m instanceof Api.Message && result.has(m.id)) {
+        const text = textOf(m);
+        result.set(m.id, text ? [m.id, m.date, text] : null);
+      }
+    }
+  }
+  return result;
+}
+
+function toInputChannel(peer: Api.InputPeerChannel): Api.InputChannel {
+  return new Api.InputChannel({ channelId: peer.channelId, accessHash: peer.accessHash });
+}
+
+export interface ScanOptions {
+  /** Игнорировать кэш и загрузить всё заново. */
+  full: boolean;
+}
+
+export interface ScanSummary {
+  results: ChatResult[];
+  /** Был ли этот поиск полным проходом (по просьбе или потому что кэш устарел). */
+  fullScan: boolean;
+  /** Сколько чатов взято из кэша без запросов к Telegram. */
+  fromCache: number;
+}
+
 export async function scan(
   client: TelegramClient,
   query: string,
   mode: Mode,
   cutoff: number,
+  opts: ScanOptions,
   onProgress: ProgressFn,
-): Promise<ChatResult[]> {
+): Promise<ScanSummary> {
   const state: Progress = { phase: "scan", chatsDone: 0, chatsTotal: 0, found: 0, deleted: 0, current: "загрузка списка чатов" };
   const report = () => onProgress({ ...state });
   report();
-
   const onWait = (s: number) => {
     state.waitSeconds = s;
     report();
   };
+
+  const me = await client.getMe();
+  const meta = await ensureOwner(me.id.toString());
+  const full = needsFullRescan(meta.lastFullScan, cutoff, opts.full);
+  const cache = await getAllChats();
+
   // Без folder GramJS возвращает все диалоги: основной список и архив.
   const dialogs = (await withFlood(() => client.getDialogs({}), onWait)).filter(canHaveMyMessages);
   state.chatsTotal = dialogs.length;
   report();
 
   const results: ChatResult[] = [];
+  let fromCache = 0;
 
   await runPool(dialogs, CONCURRENCY, async (d) => {
-    const res: ChatResult = { title: titleOf(d), peer: d.inputEntity, ids: [], deleted: 0 };
+    const key = d.id?.toString() ?? String(d.title);
+    const res: ChatResult = { key, title: titleOf(d), peer: d.inputEntity, ids: [], deleted: 0 };
     state.current = res.title;
     report();
     try {
-      let offsetId = 0;
-      for (;;) {
-        const page = await withFlood(
-          () =>
-            client.invoke(
-              new Api.messages.Search({
-                peer: d.inputEntity,
-                q: "",
-                fromId: new Api.InputPeerSelf(),
-                filter: new Api.InputMessagesFilterEmpty(),
-                minDate: 0,
-                maxDate: cutoff, // сервер отдаёт сообщения не позже отсечки; строгую границу проверяем ниже
-                offsetId,
-                addOffset: 0,
-                limit: PAGE_SIZE,
-                maxId: 0,
-                minId: 0,
-                hash: bigInt(0),
-              }),
-            ),
-          onWait,
-        );
-        if (page instanceof Api.messages.MessagesNotModified) break;
-        const msgs = page.messages;
-        if (msgs.length === 0) break;
-        for (const m of msgs) {
-          if (!(m instanceof Api.Message)) continue; // служебные сообщения не трогаем
-          if (!isBeforeCutoff(m.date, cutoff)) continue;
-          if (matches(mode, query, textOf(m))) res.ids.push(m.id);
-        }
-        // Тип messages.Messages означает, что сервер отдал всё сразу. В остальных случаях
-        // листаем до пустой страницы: Telegram иногда возвращает меньше limit, хотя сообщения ещё есть.
-        if (page instanceof Api.messages.Messages) break;
-        const lastId = msgs[msgs.length - 1].id;
-        if (lastId === offsetId) break;
-        offsetId = lastId;
+      const entry = cache.get(key);
+      const plan = planChat(entry, d.date, full);
+      let messages: CachedMessage[];
+      const freshIds = new Set<number>();
+      if (plan.kind === "skip") {
+        fromCache++;
+        messages = entry!.messages;
+      } else {
+        const fresh = await fetchOwn(client, d.inputEntity, cutoff, plan.kind === "incremental" ? plan.minId : 0, onWait);
+        for (const m of fresh) freshIds.add(m[0]);
+        messages = plan.kind === "incremental" ? mergeMessages(entry!.messages, fresh) : fresh;
       }
+
+      const isMatch = (m: CachedMessage) => isBeforeCutoff(m[1], cutoff) && matches(mode, query, m[2]);
+      // Найденное из кэша сверяем с сервером: сообщение могли удалить или отредактировать.
+      const stale = messages.filter((m) => isMatch(m) && !freshIds.has(m[0])).map((m) => m[0]);
+      if (stale.length) messages = applyServerCheck(messages, await checkOnServer(client, d.inputEntity, stale, onWait));
+
+      res.ids = messages.filter(isMatch).map((m) => m[0]);
+      if (plan.kind !== "skip" || stale.length) await putChat({ key, syncedUntil: cutoff, messages });
     } catch (err) {
       res.error = explainError(err);
     }
@@ -152,7 +245,8 @@ export async function scan(
     report();
   });
 
-  return results;
+  if (full) await putMeta({ ...meta, lastFullScan: cutoff });
+  return { results, fullScan: full, fromCache };
 }
 
 export async function deleteFound(client: TelegramClient, chats: ChatResult[], onProgress: ProgressFn): Promise<void> {
@@ -166,10 +260,12 @@ export async function deleteFound(client: TelegramClient, chats: ChatResult[], o
   };
   const report = () => onProgress({ ...state });
   report();
+  const cache = await getAllChats();
 
   await runPool(work, CONCURRENCY, async (chat) => {
     state.current = chat.title;
     report();
+    const removed: number[] = [];
     const isChannel = chat.peer instanceof Api.InputPeerChannel;
     for (const batch of chunk(chat.ids, DELETE_BATCH)) {
       try {
@@ -177,13 +273,7 @@ export async function deleteFound(client: TelegramClient, chats: ChatResult[], o
           () =>
             isChannel
               ? client.invoke(
-                  new Api.channels.DeleteMessages({
-                    channel: new Api.InputChannel({
-                      channelId: (chat.peer as Api.InputPeerChannel).channelId,
-                      accessHash: (chat.peer as Api.InputPeerChannel).accessHash,
-                    }),
-                    id: batch,
-                  }),
+                  new Api.channels.DeleteMessages({ channel: toInputChannel(chat.peer as Api.InputPeerChannel), id: batch }),
                 )
               : client.invoke(new Api.messages.DeleteMessages({ id: batch, revoke: true })),
           (s) => {
@@ -194,12 +284,16 @@ export async function deleteFound(client: TelegramClient, chats: ChatResult[], o
         // ptsCount — сколько сообщений сервер действительно удалил.
         const n = affected.ptsCount ?? batch.length;
         chat.deleted += n;
+        removed.push(...batch);
         state.deleted += n;
         report();
       } catch (err) {
         chat.error = explainError(err);
       }
     }
+    // Удалённые сообщения убираем из кэша, чтобы следующий поиск их не находил.
+    const entry = cache.get(chat.key);
+    if (entry && removed.length) await putChat({ ...entry, messages: withoutIds(entry.messages, removed) }).catch(() => {});
     state.chatsDone++;
     report();
   });

@@ -55,3 +55,5 @@ details summary { cursor: pointer; color: var(--hint); font-size: 14px; }
 .row { display: flex; justify-content: space-between; align-items: center; }
 [hidden] { display: none !important; }
 .field { display: flex; flex-direction: column; gap: 6px; }
+label.check { display: flex; align-items: center; gap: 8px; color: var(--text); font-size: 15px; }
+label.check input { width: 18px; height: 18px; margin: 0; }

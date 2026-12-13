@@ -1,6 +1,8 @@
 import "./polyfills"; // должен идти первым: GramJS ждёт глобальный Buffer
 import type { TelegramClient } from "telegram";
-import { CONCURRENCY, deleteFound, scan, serverNow, type ChatResult, type Progress } from "./cleaner";
+import { CONCURRENCY, deleteFound, scan, serverNow, type ChatResult, type Progress, type ScanSummary } from "./cleaner";
+import { cacheStats, clearCache } from "./cache";
+import { FULL_RESCAN_DAYS } from "./cachePlan";
 import type { Mode } from "./match";
 import {
   createClient,
@@ -215,11 +217,26 @@ function showMain() {
   );
   const findBtn = h("button", { textContent: "Найти" });
   const err = h("div", { class: "error" });
+  const fullBox = h("input", { type: "checkbox" });
+  const fullLabel = h(
+    "label",
+    { class: "check" },
+    fullBox,
+    h("span", { textContent: "Полная проверка (без кэша, дольше)" }),
+  );
+  const cacheInfo = h("p", { class: "hint" });
+  void describeCache(cacheInfo);
   const logout = h("button", { class: "ghost", textContent: "Выйти из аккаунта" });
   logout.onclick = async () => {
+    await clearCache().catch(() => {});
     await signOut(client);
     client = null;
     void boot();
+  };
+  const resetCache = h("button", { class: "ghost", textContent: "Очистить кэш" });
+  resetCache.onclick = async () => {
+    await clearCache();
+    void describeCache(cacheInfo);
   };
 
   findBtn.onclick = () => {
@@ -229,7 +246,7 @@ function showMain() {
       return;
     }
     const mode = (modes.querySelector("input:checked") as HTMLInputElement).value as Mode;
-    void runScan(q, mode);
+    void runScan(q, mode, fullBox.checked);
   };
 
   screen(
@@ -244,11 +261,31 @@ function showMain() {
         textContent:
           "Ищутся только ваши сообщения во всех чатах, включая архив. Удаляются у всех собеседников. Регистр букв не важен.",
       }),
+      fullLabel,
+      cacheInfo,
       err,
       findBtn,
     ),
-    h("div", { class: "row" }, logout),
+    h("div", { class: "row" }, logout, resetCache),
   );
+}
+
+/** Строка о состоянии кэша под формой поиска. */
+async function describeCache(el: HTMLElement) {
+  try {
+    const st = await cacheStats();
+    if (!st.chats) {
+      el.textContent = "Кэш пуст: первый поиск загрузит все ваши сообщения, это займёт время. Следующие будут быстрыми.";
+      return;
+    }
+    const days = st.lastFullScan ? Math.floor((Date.now() / 1000 - st.lastFullScan) / 86400) : null;
+    const when = days === null ? "ещё не было" : days === 0 ? "сегодня" : `${days} дн. назад`;
+    el.textContent =
+      `В кэше ${st.messages} ваших сообщений из ${st.chats} чатов. Полная проверка: ${when}. ` +
+      `Раз в ${FULL_RESCAN_DAYS} дней она запускается сама.`;
+  } catch {
+    el.textContent = "Кэш недоступен в этом браузере: каждый поиск будет полным.";
+  }
 }
 
 function modeOption(value: Mode, title: string, sub: string, checked: boolean) {
@@ -310,31 +347,39 @@ async function busy<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
-async function runScan(query: string, mode: Mode) {
+async function runScan(query: string, mode: Mode, full: boolean) {
   const pv = progressView();
   screen(warningBanner(), pv.node);
   try {
-    const results = await busy(async () => {
+    const summary = await busy(async () => {
       // Отсечка: точное время сервера Telegram в момент нажатия «Найти».
       const cutoff = await serverNow(client!);
-      return scan(client!, query, mode, cutoff, pv.update);
+      return scan(client!, query, mode, cutoff, { full }, pv.update);
     });
-    showFound(results);
+    showFound(summary.results, summary);
   } catch (e) {
     showFatal(e);
   }
 }
 
-function showFound(results: ChatResult[]) {
+function showFound(results: ChatResult[], summary?: ScanSummary) {
   const withIds = results.filter((r) => r.ids.length > 0);
   const total = withIds.reduce((s, r) => s + r.ids.length, 0);
   const failed = results.filter((r) => r.error);
   const back = h("button", { class: "ghost", textContent: "← Изменить запрос" });
   back.onclick = () => showMain();
+  const how = summary
+    ? h("p", {
+        class: "hint",
+        textContent: summary.fullScan
+          ? "Это была полная проверка всех чатов."
+          : `Из кэша без запросов к Telegram: ${summary.fromCache} чатов. Найденное из кэша сверено с сервером.`,
+      })
+    : null;
 
   if (total === 0) {
     screen(
-      h("div", { class: "card" }, h("div", { textContent: "Подходящих сообщений не найдено." }), errorsBlock(failed, "Не удалось проверить")),
+      h("div", { class: "card" }, h("div", { textContent: "Подходящих сообщений не найдено." }), how, errorsBlock(failed, "Не удалось проверить")),
       back,
     );
     return;
@@ -347,6 +392,7 @@ function showFound(results: ChatResult[]) {
       "div",
       { class: "card" },
       h("div", { textContent: `Найдено ${total} сообщений в ${withIds.length} чатах.` }),
+      how,
       h("p", { class: "hint", textContent: "Удаление необратимо. Сообщения пропадут у всех собеседников, где Telegram это позволяет." }),
       chatsTable(withIds, false),
       errorsBlock(failed, "Не удалось проверить"),
