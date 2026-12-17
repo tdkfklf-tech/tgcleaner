@@ -1,8 +1,9 @@
 import "./polyfills"; // должен идти первым: GramJS ждёт глобальный Buffer
 import type { TelegramClient } from "telegram";
-import { CONCURRENCY, chatInfo, deleteFound, loadDialogs, scan, serverNow, type ChatResult, type Progress, type ScanSummary } from "./cleaner";
+import { CONCURRENCY, chatInfo, deleteFound, loadDialogs, scan, scanMedia, serverNow, type ChatResult, type Progress, type ScanSummary } from "./cleaner";
 import { cacheStats, clearCache } from "./cache";
 import { wipeEverything } from "./wipe";
+import { DEFAULT_MEDIA, MEDIA_LABELS, type MediaKind } from "./media";
 import { FULL_RESCAN_DAYS } from "./cachePlan";
 import type { Mode } from "./match";
 import {
@@ -302,7 +303,8 @@ function humanAuthError(e: unknown): string {
 /** Состояние формы поиска сохраняется при переходе к выбору чатов и обратно. */
 let scope: Scope = loadScope();
 let draftQuery = "";
-let draftMode: Mode = "contains";
+let draftMode: Mode | "media" = "contains";
+let mediaKinds: MediaKind[] = [...DEFAULT_MEDIA];
 
 function showMain() {
   persistSession(client!);
@@ -313,8 +315,20 @@ function showMain() {
     { class: "modes" },
     modeOption("contains", "По контексту", "фраза встречается в сообщении", draftMode === "contains"),
     modeOption("exact", "Подстрочно", "сообщение совпадает полностью", draftMode === "exact"),
+    modeOption("media", "Медиа и файлы", "по типу, без текста", draftMode === "media"),
   );
-  modes.onchange = () => (draftMode = (modes.querySelector("input:checked") as HTMLInputElement).value as Mode);
+  const mediaBox = mediaChooser();
+  const textBox = h("div", { class: "field" }, h("label", { textContent: "Что удалить" }), query);
+  const syncMode = () => {
+    const media = draftMode === "media";
+    mediaBox.hidden = !media;
+    textBox.hidden = media;
+    findBtn.textContent = "Найти";
+  };
+  modes.onchange = () => {
+    draftMode = (modes.querySelector("input:checked") as HTMLInputElement).value as Mode | "media";
+    syncMode();
+  };
   const findBtn = h("button", { textContent: "Найти" });
   const err = h("div", { class: "error" });
   const fullBox = h("input", { type: "checkbox" });
@@ -340,6 +354,18 @@ function showMain() {
   };
 
   findBtn.onclick = () => {
+    if (draftMode === "media") {
+      if (!mediaKinds.length) {
+        err.textContent = "Выберите хотя бы один тип.";
+        return;
+      }
+      if (!scope.chats?.length && !Object.values(scope.kinds).some(Boolean)) {
+        err.textContent = "Выберите, где искать: хотя бы один тип чатов.";
+        return;
+      }
+      void runMediaScan();
+      return;
+    }
     const q = query.value;
     if (!q.trim()) {
       err.textContent = "Введите текст для поиска.";
@@ -357,9 +383,9 @@ function showMain() {
     h(
       "div",
       { class: "card" },
-      h("label", { textContent: "Что удалить" }),
-      query,
       modes,
+      textBox,
+      mediaBox,
       scopeBlock(),
       h("p", {
         class: "hint",
@@ -375,6 +401,45 @@ function showMain() {
     apiKeysBlock(),
     wipeButton(),
   );
+  syncMode();
+}
+
+/** Выбор типов вложений для режима «Медиа и файлы». */
+function mediaChooser() {
+  const chips = h("div", { class: "chips" });
+  for (const k of Object.keys(MEDIA_LABELS) as MediaKind[]) {
+    const box = h("input", { type: "checkbox", checked: mediaKinds.includes(k) });
+    box.onchange = () => {
+      mediaKinds = box.checked ? [...mediaKinds, k] : mediaKinds.filter((x) => x !== k);
+    };
+    chips.append(h("label", { class: "chip" }, box, h("span", { textContent: MEDIA_LABELS[k] })));
+  }
+  return h(
+    "div",
+    { class: "field" },
+    h("label", { textContent: "Какие сообщения удалить" }),
+    chips,
+    h("p", {
+      class: "hint",
+      textContent:
+        "В личных чатах и с ботами удаляются вложения обеих сторон, у вас и у собеседника. В группах только ваши. " +
+        "«Все сообщения целиком» удалит в личных чатах всю переписку.",
+    }),
+  );
+}
+
+async function runMediaScan() {
+  const pv = progressView();
+  screen(warningBanner(), pv.node);
+  try {
+    const summary = await busy(async () => {
+      const cutoff = await serverNow(client!);
+      return scanMedia(client!, mediaKinds, cutoff, scope, pv.update);
+    });
+    showFound(summary.results, summary);
+  } catch (e) {
+    showFatal(e);
+  }
 }
 
 /**
@@ -554,7 +619,7 @@ async function describeCache(el: HTMLElement) {
   }
 }
 
-function modeOption(value: Mode, title: string, sub: string, checked: boolean) {
+function modeOption(value: Mode | "media", title: string, sub: string, checked: boolean) {
   return h(
     "label",
     {},
@@ -637,8 +702,9 @@ function showFound(results: ChatResult[], summary?: ScanSummary) {
   const how = summary
     ? h("p", {
         class: "hint",
-        textContent:
-          `Проверено ваших сообщений с текстом: ${summary.scannedMessages} в ${summary.scannedChats} чатах. ` +
+        textContent: summary.media
+          ? `Проверено чатов: ${summary.scannedChats}. Типы: ${mediaKinds.map((k) => MEDIA_LABELS[k].toLowerCase()).join(", ")}.`
+          : `Проверено ваших сообщений с текстом: ${summary.scannedMessages} в ${summary.scannedChats} чатах. ` +
           (summary.extraFromServer
             ? `Поиск Telegram по личным чатам добавил ещё ${summary.extraFromServer}. `
             : "") +

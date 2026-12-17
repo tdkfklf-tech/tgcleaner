@@ -76,3 +76,4 @@ label.pick {
 label.pick small { color: var(--hint); font-size: 12px; }
 label.pick span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 button.danger-text { color: var(--danger); font-size: 14px; }
+.modes { flex-wrap: wrap; } .modes label { min-width: 140px; }

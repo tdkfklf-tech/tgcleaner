@@ -10,6 +10,7 @@ import { getPeerId } from "telegram/Utils";
 import type { Dialog } from "telegram/tl/custom/dialog";
 import { chunk, isBeforeCutoff, matches, type Mode } from "./match";
 import { runPool } from "./pool";
+import { findMedia, type MediaKind } from "./media";
 import { inScope, isEverywhere, type ChatInfo, type ChatKind, type Scope } from "./scope";
 import { applyServerCheck, fullPassStart, mergeMessages, planChat, withoutIds, type CachedMessage, type ChatCache } from "./cachePlan";
 import { ensureOwner, getAllChats, putChat, putMeta, type CacheMeta } from "./cache";
@@ -339,6 +340,48 @@ async function globalSearch(
   return added;
 }
 
+/** Поиск по типу вложения (режим «Медиа и файлы») во всех выбранных чатах. */
+export async function scanMedia(
+  client: TelegramClient,
+  kinds: MediaKind[],
+  cutoff: number,
+  scope: Scope,
+  onProgress: ProgressFn,
+): Promise<ScanSummary> {
+  const state: Progress = { phase: "scan", chatsDone: 0, chatsTotal: 0, found: 0, deleted: 0, current: "загрузка списка чатов" };
+  const report = () => onProgress({ ...state });
+  report();
+  const onWait = (s: number) => {
+    state.waitSeconds = s;
+    report();
+  };
+  const dialogs = (await loadDialogs(client, (n) => {
+    state.current = `загрузка списка чатов: ${n}`;
+    report();
+  })).filter((d) => canHaveMyMessages(d) && inScope(chatInfo(d), scope));
+  state.chatsTotal = dialogs.length;
+  report();
+
+  const results: ChatResult[] = [];
+  await runPool(dialogs, CONCURRENCY, async (d) => {
+    const info = chatInfo(d);
+    const res: ChatResult = { key: info.key, title: titleOf(d), peer: d.inputEntity, ids: [], deleted: 0 };
+    state.current = res.title;
+    report();
+    try {
+      const bothSides = info.kind === "private" || info.kind === "bots" || info.kind === "saved";
+      res.ids = await findMedia(client, d, kinds, cutoff, bothSides, (fn) => withFlood(fn, onWait));
+    } catch (err) {
+      res.error = explainError(err);
+    }
+    state.found += res.ids.length;
+    state.chatsDone++;
+    if (res.ids.length || res.error) results.push(res);
+    report();
+  });
+  return { results, fullScan: false, fromCache: 0, scannedMessages: state.found, scannedChats: dialogs.length, extraFromServer: 0, media: true };
+}
+
 export interface ScanOptions {
   /** Игнорировать кэш и загрузить всё заново. */
   full: boolean;
@@ -366,6 +409,8 @@ export interface ScanSummary {
   scannedChats: number;
   /** Сколько подходящих сообщений нашёл только серверный поиск (чужие в личных чатах и пропущенные свои). */
   extraFromServer: number;
+  /** Это был поиск по типу вложения. */
+  media?: boolean;
 }
 
 export async function scan(
